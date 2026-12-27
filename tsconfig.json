@@ -10,10 +10,9 @@
     "forceConsistentCasingInFileNames": true,
     "strict": true,
     "skipLibCheck": true,
-    "baseUrl": ".",
     "paths": {
       "fzstd": [
-        "lib/fzstd.js"
+        "./lib/fzstd.js"
       ]
     },
     "outDir": "./dist",

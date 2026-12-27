@@ -12,6 +12,6 @@
   "license": "MIT",
   "devDependencies": {
     "copyfiles": "^2.4.1",
-    "typescript": "^5.8.3"
+    "typescript": "^7.1.2"
   }
 }
