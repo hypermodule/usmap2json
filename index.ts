@@ -1,12 +1,16 @@
 ﻿import * as fzstd from "./lib/fzstd.js";
 
+const UTF8_DECODER = new TextDecoder("utf-8", {fatal: true});
+const UTF16_LE_DECODER = new TextDecoder("utf-16le", {fatal: true});
+
 class BinaryReader {
+    private readonly bytes: Uint8Array;
     private readonly view: DataView;
-    private offset: number;
+    private offset = 0;
 
     constructor(data: Uint8Array) {
-        this.view = new DataView(data.buffer);
-        this.offset = data.byteOffset;
+        this.bytes = data;
+        this.view = new DataView(data.buffer, data.byteOffset, data.byteLength);
     }
 
     readU8() {
@@ -52,7 +56,7 @@ class BinaryReader {
     }
 
     readI64() {
-        const result = this.view.getBigUint64(this.offset, true);
+        const result = this.view.getBigInt64(this.offset, true);
         this.offset += 8;
         return result;
     }
@@ -74,7 +78,32 @@ class BinaryReader {
     }
 
     getRemainingBytes() {
-        return new Uint8Array(this.view.buffer, this.offset);
+        return this.bytes.subarray(this.offset);
+    }
+
+    readBytes(length: number): Uint8Array {
+        const value = this.bytes.subarray(this.offset, this.offset + length);
+        this.offset += length;
+        return value;
+    }
+
+    readFString(): string {
+        const num = this.readI32();
+
+        if (num === 0) {
+            return "";
+        }
+
+        if (num > 0) {
+            const chars = this.readBytes(num - 1);
+            this.readU8(); // Skip null terminator
+            return UTF8_DECODER.decode(chars);
+        } else {
+            const len = -num * 2;
+            const wchars = this.readBytes(len - 2);
+            this.readU16(); // Skip null terminator
+            return UTF16_LE_DECODER.decode(wchars);
+        }
     }
 }
 
@@ -86,6 +115,7 @@ enum UsmapVersion {
     LongFName,
     LargeEnums,
     ExplicitEnumValues,
+    EngineVersioning,
     LatestPlusOne,
     Latest = LatestPlusOne - 1
 }
@@ -115,6 +145,14 @@ type PackageVersioning = {
     packageVersion: PackageFileVersion;
     customVersions: CustomVersion[];
     netCL: number;
+}
+
+type EngineVersion = {
+    major: number;
+    minor: number;
+    patch: number;
+    changeList: number;
+    branch: string;
 }
 
 /* -------- */
@@ -150,7 +188,13 @@ enum PropertyTypeKind {
     FieldPathProperty,
     OptionalProperty,
     Utf8StrProperty,
-    AnsiStrProperty
+    AnsiStrProperty,
+    ClassProperty,
+    MulticastInlineDelegateProperty,
+    SoftClassProperty,
+    VerseStringProperty,
+    VerseDynamicProperty,
+    VerseFunctionProperty,
 }
 
 type EnumMember = {
@@ -209,6 +253,7 @@ type Struct = {
 }
 
 type Usmap = {
+    engineVersion: EngineVersion | null;
     packageVersioning: PackageVersioning | null;
     names: string[];
     enums: Enum[];
@@ -249,6 +294,16 @@ function readPackageVersioning(reader: BinaryReader): PackageVersioning {
     const netCL = reader.readU32();
 
     return {packageVersion, customVersions, netCL};
+}
+
+function readEngineVersion(reader: BinaryReader): EngineVersion {
+    const major = reader.readU16();
+    const minor = reader.readU16();
+    const patch = reader.readU16();
+    const changeList = reader.readU32();
+    const branch = reader.readFString();
+
+    return {major, minor, patch, changeList, branch};
 }
 
 /* -------- */
@@ -350,6 +405,7 @@ function parseUsmapBody(version: UsmapVersion, data: Uint8Array): Usmap {
     }
 
     return {
+        engineVersion: null,
         packageVersioning: null,
         names: nameMap,
         enums: [...enums.values()],
@@ -362,12 +418,12 @@ function parseUsmap(data: Uint8Array): Usmap {
 
     const magic = reader.readU16();
     if (magic !== MAGIC) {
-        throw new Error("Usmap has invalid magic: " + magic);
+        throw new Error(".usmap has invalid magic: " + magic);
     }
 
     const usmapVersion = reader.readU8();
     if (usmapVersion > UsmapVersion.Latest) {
-        throw new Error("Usmap has invalid version: " + usmapVersion);
+        throw new Error("Unsupported .usmap version: " + usmapVersion);
     }
 
     let hasVersioning = false;
@@ -376,7 +432,15 @@ function parseUsmap(data: Uint8Array): Usmap {
         hasVersioning = b === 1;
     }
 
-    const packageVersioning = hasVersioning ? readPackageVersioning(reader) : null;
+    let engineVersion: EngineVersion | null = null;
+    let packageVersioning: PackageVersioning | null = null;
+    if (hasVersioning) {
+        if (usmapVersion >= UsmapVersion.EngineVersioning) {
+            engineVersion = readEngineVersion(reader);
+        }
+
+        packageVersioning = readPackageVersioning(reader);
+    }
 
     const compressionMethod = reader.readU8();
     const sizeCompressed = reader.readU32();
@@ -393,7 +457,7 @@ function parseUsmap(data: Uint8Array): Usmap {
             uncompressed = body.slice();
             break;
         case UsmapCompressionMethod.Oodle:
-            throw new Error("Usmap uses Oodle compression, which is unsupported");
+            throw new Error(".usmap uses Oodle compression, which is unsupported");
         case UsmapCompressionMethod.Brotli:
             uncompressed = (window as any).brotli.decompress(body);
             break;
@@ -405,11 +469,19 @@ function parseUsmap(data: Uint8Array): Usmap {
     }
 
     const result = parseUsmapBody(usmapVersion, uncompressed);
+    result.engineVersion = engineVersion;
     result.packageVersioning = packageVersioning;
     return result;
 }
 
 function jsonifyUsmap(usmap: Usmap): string {
+    let repr = {
+        engineVersion: usmap.engineVersion ?? undefined,
+        packageVersioning: usmap.packageVersioning ?? undefined,
+        enums: usmap.enums,
+        structs: usmap.structs
+    };
+
     const replacer = (key: any, value: any) => {
         if (typeof value === "bigint") {
             if (Number.MIN_SAFE_INTEGER <= value && value <= Number.MAX_SAFE_INTEGER) {
@@ -421,7 +493,7 @@ function jsonifyUsmap(usmap: Usmap): string {
         return value;
     };
 
-    return JSON.stringify({ enums: usmap.enums, structs: usmap.structs }, replacer, 2);
+    return JSON.stringify(repr, replacer, 2);
 }
 
 export { parseUsmap, jsonifyUsmap };
